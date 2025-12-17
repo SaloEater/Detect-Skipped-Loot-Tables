@@ -88,6 +88,12 @@ dependencies {
     minecraft "net.minecraftforge:forge:${minecraft_version}-${forge_version}"
 
     annotationProcessor 'org.spongepowered:mixin:0.8.5:processor'
+
+    runtimeOnly fg.deobf("curse.maven:curiosapi-309927:6418456")
+    runtimeOnly fg.deobf("curse.maven:geckolib-388172:7025129")
+    runtimeOnly fg.deobf("curse.maven:terramity-1084134:6054971")
+    runtimeOnly fg.deobf("curse.maven:cael-308989:5281700")
+    runtimeOnly fg.deobf("curse.maven:dn-638535:7176781")
 }
 
 
