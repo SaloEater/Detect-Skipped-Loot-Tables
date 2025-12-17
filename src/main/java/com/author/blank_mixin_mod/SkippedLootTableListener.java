@@ -1,5 +1,7 @@
 package com.author.blank_mixin_mod;
 
+import com.author.blank_mixin_mod.mixin.LootPoolAccessor;
+import com.author.blank_mixin_mod.mixin.LootTableAccessor;
 import com.google.gson.Gson;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonParseException;
@@ -14,6 +16,7 @@ import net.minecraft.util.GsonHelper;
 import net.minecraft.util.profiling.ProfilerFiller;
 import net.minecraft.world.level.storage.loot.LootDataManager;
 import net.minecraft.world.level.storage.loot.LootDataType;
+import net.minecraft.world.level.storage.loot.LootPool;
 import org.slf4j.Logger;
 
 import java.io.BufferedReader;
@@ -226,13 +229,143 @@ public class SkippedLootTableListener implements PreparableReloadListener {
         LootTableRegistry.setSkippedTables(skippedTables);
         LootTableRegistry.setAllFoundTables(allFoundTables);
 
-        // Trigger injection if configured
-        if (LootTableInjectionConfig.isInjectAll() || !LootTableInjectionConfig.getWhitelist().isEmpty()) {
-            LOGGER.info("Triggering loot table injection...");
-            LootTableInjector.injectSkippedTables(lootDataManager);
-        } else {
-            LOGGER.info("No injection configured. Use /skippedloottables inject to enable.");
+        // Automatically merge all skipped loot tables with existing ones
+        if (!skippedTables.isEmpty()) {
+            LOGGER.info("==================================================");
+            LOGGER.info("AUTOMATIC MERGING OF SKIPPED LOOT TABLES");
+            LOGGER.info("==================================================");
+
+            int mergedCount = injectSkippedTablesWithEntries(skippedTables);
+
+            if (mergedCount > 0) {
+                LOGGER.info("Successfully merged {} loot table(s) with their skipped versions", mergedCount);
+                LOGGER.info("All loot pools from overwritten tables have been combined!");
+            } else {
+                LOGGER.info("No loot tables were merged (all skipped tables were empty)");
+            }
+            LOGGER.info("==================================================");
         }
+    }
+
+    /**
+     * Merge skipped loot tables with existing ones by directly adding pools to the existing table.
+     * This modifies the winning table in-place using its addPool() method.
+     *
+     * @param skippedTables Map of skipped loot tables
+     * @return Number of tables merged
+     */
+    private int injectSkippedTablesWithEntries(Map<ResourceLocation, List<LoadedLootTable>> skippedTables) {
+        if (!(lootDataManager instanceof com.author.blank_mixin_mod.mixin.LootDataManagerAccessor accessor)) {
+            LOGGER.error("LootDataManager is not an instance of LootDataManagerAccessor! Cannot merge skipped tables.");
+            return 0;
+        }
+
+        int mergedCount = 0;
+        int totalPoolsAdded = 0;
+
+        // Get current elements (no need for mutable copy - we modify in place!)
+        Map<net.minecraft.world.level.storage.loot.LootDataId<?>, ?> currentElements = accessor.getElements();
+
+        // Iterate through all skipped tables
+        for (Map.Entry<ResourceLocation, List<LoadedLootTable>> entry : skippedTables.entrySet()) {
+            ResourceLocation originalLocation = entry.getKey();
+            List<LoadedLootTable> skippedTablesList = entry.getValue();
+
+            LOGGER.debug("Processing {} skipped table(s) for: {}", skippedTablesList.size(), originalLocation);
+
+            // Get the winning (currently loaded) table
+            net.minecraft.world.level.storage.loot.LootDataId<?> currentId =
+                new net.minecraft.world.level.storage.loot.LootDataId<>(
+                    net.minecraft.world.level.storage.loot.LootDataType.TABLE, originalLocation);
+
+            Object currentTable = currentElements.get(currentId);
+
+            // Only merge if the current table exists and is a LootTable
+            if (!(currentTable instanceof net.minecraft.world.level.storage.loot.LootTable winningTable)) {
+                LOGGER.debug("Current table for {} is not a LootTable, skipping merge", originalLocation);
+                continue;
+            }
+
+            // Check if table is frozen - if so, we need to unfreeze it first
+            if (winningTable.isFrozen()) {
+                if (winningTable instanceof com.author.blank_mixin_mod.mixin.LootTableAccessor accessor2) {
+                    accessor2.setFrozen(false);
+                    LOGGER.debug("Unfroze table {} for merging", originalLocation);
+                } else {
+                    LOGGER.error("Cannot unfreeze table {} - accessor not available", originalLocation);
+                    continue;
+                }
+            }
+
+            int poolsAddedForThisTable = 0;
+
+            // Add pools from all skipped tables that have entries
+            for (LoadedLootTable skippedTable : skippedTablesList) {
+                if (skippedTable.table instanceof net.minecraft.world.level.storage.loot.LootTable lootTable) {
+                    if (!hasLootEntries(lootTable)) {
+                        LOGGER.debug("Skipping empty table from: {}", skippedTable.source);
+                        continue;
+                    }
+
+                    LOGGER.info("  Merging pools from: {} (source: {})", originalLocation, skippedTable.source);
+
+                    // Extract pools from the skipped table and add them to the winning table
+                    var skippedAccessor = (LootTableAccessor) lootTable;
+                        List<LootPool> pools = skippedAccessor.getPools();
+
+                        for (LootPool pool : pools) {
+                            try {
+                                // Directly add the pool to the winning table!
+                                var poolAccessor = (LootPoolAccessor) pool;
+                                poolAccessor.setName(skippedTable.source + "_" + pool.getName());
+                                winningTable.addPool(pool);
+                                poolsAddedForThisTable++;
+                                totalPoolsAdded++;
+                            } catch (Exception e) {
+                                LOGGER.error("Failed to add pool from {} (source: {}): {}",
+                                    originalLocation, skippedTable.source, e.getMessage());
+                            }
+                        }
+                }
+            }
+
+            if (poolsAddedForThisTable > 0) {
+                mergedCount++;
+                LOGGER.info("  Successfully added {} pool(s) to: {}", poolsAddedForThisTable, originalLocation);
+
+                // Re-freeze the table if needed
+                if (!winningTable.isFrozen()) {
+                    winningTable.freeze();
+                    LOGGER.debug("Re-froze table {}", originalLocation);
+                }
+            }
+        }
+
+        if (mergedCount > 0) {
+            LOGGER.info("Total: Added {} pool(s) across {} table(s)", totalPoolsAdded, mergedCount);
+        }
+
+        return mergedCount;
+    }
+
+
+    /**
+     * Check if a loot table has entries (pools with items)
+     */
+    private boolean hasLootEntries(Object table) {
+        // For loot tables, check if they have any pools
+        if (table instanceof net.minecraft.world.level.storage.loot.LootTable lootTable) {
+            if (lootTable instanceof com.author.blank_mixin_mod.mixin.LootTableAccessor accessor) {
+                java.util.List<net.minecraft.world.level.storage.loot.LootPool> pools = accessor.getPools();
+                return pools != null && !pools.isEmpty();
+            } else {
+                LOGGER.debug("LootTable does not implement accessor, assuming it has entries");
+                return true; // If we can't check, assume it has entries to be safe
+            }
+        }
+
+        // For other types (predicates, modifiers), always inject
+        return true;
     }
 
     public Map<ResourceLocation, List<LoadedLootTable>> getSkippedTables() {

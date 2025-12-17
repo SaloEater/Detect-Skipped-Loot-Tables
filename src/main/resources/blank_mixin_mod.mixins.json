@@ -8,6 +8,8 @@
   ],
   "mixins": [
     "LootDataManagerAccessor",
+    "LootPoolAccessor",
+    "LootTableAccessor",
     "ReloadableServerResourcesAccessor"
   ],
   "injectors": {
